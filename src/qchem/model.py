@@ -1,389 +1,337 @@
+"""Minimal PyTorch Geometric models and VGAE losses built on cosmosis.model."""
+
+from functools import lru_cache
 import inspect
+from typing import Any, Sequence
 
-from cosmosis.model import CModel, FFNet
-
-from torch import nn, log, mean, sum, exp, randn_like, matmul, Tensor, cat, sigmoid
-from torch import isnan, log, abs, reshape
-
+import torch
+from torch import nn
 import torch.nn.functional as F
 from torch.optim import Adam
+from torch_geometric.nn import NNConv, conv, models as pygmodels, norm, pool
+from torch_geometric.utils import batched_negative_sampling
 
-from torch_geometric.nn import models as pygmodels
-from torch_geometric.nn import aggr, conv, norm, pool
-from torch_geometric.nn import NNConv, VGAE, GCNConv
+from cosmosis.model import CModel, FFNet, ff_unit
 
-from torch_geometric.utils import batched_negative_sampling, negative_sampling
+MAX_LOGSTD = 10.0
+EPS = 1e-7
+
+
+@lru_cache(maxsize=64)
+def _forward_params(cls: type[nn.Module]) -> frozenset[str]:
+    """Cache forward() parameter names per layer class to avoid per-step inspection."""
+    return frozenset(inspect.signature(cls.forward).parameters)
+
+
+def gonv_unit(
+    in_channels: int,
+    out_channels: int,
+    convolution: str = "SAGEConv",
+    normal: str | None = "LayerNorm",
+    conv_act: str | None = "ReLU",
+    dropout: float | None = 0.1,
+    layer_param: dict[str, Any] | None = None,
+    norm_param: dict[str, Any] | None = None,
+) -> nn.Sequential:
+    """Graph convolution block: Conv -> optional Norm -> optional Activation -> optional Dropout."""
+    conv_cls = NetConv if convolution == "NetConv" else getattr(conv, convolution)
+    layers: list[nn.Module] = [conv_cls(in_channels, out_channels, **(layer_param or {}))]
+    if normal is not None:
+        layers.append(getattr(norm, normal)(out_channels, **(norm_param or {})))
+    if conv_act is not None:
+        layers.append(getattr(nn, conv_act)())
+    if dropout is not None:
+        layers.append(nn.Dropout(p=dropout))
+    return nn.Sequential(*layers)
+
+
+class NetConv(nn.Module):
+    """NNConv wrapper with an internal edge-feature network."""
+
+    def __init__(self, in_channels: int, out_channels: int, edge_features: int = 0, aggr: str = "mean"):
+        super().__init__()
+        edge_net = ff_unit(edge_features, in_channels * out_channels)
+        self.conv = NNConv(in_channels, out_channels, edge_net, aggr=aggr)
+
+    def forward(
+        self, x: torch.Tensor, edge_index: torch.Tensor, edge_attr: torch.Tensor
+    ) -> torch.Tensor:
+        return self.conv(x, edge_index, edge_attr)
 
 
 class GModel(CModel):
-    """Graph Model base"""
+    """Base graph neural network built on cosmosis.model.CModel."""
 
-    def __init__(self, model_param):
-        super().__init__(model_param)
+    def __init__(
+        self,
+        edge_attr: Sequence[str] = (),
+        pooling: str | None = None,
+        activation: str | None = None,
+        ffn_param: dict[str, Any] | None = None,
+        data_keys: Sequence[str] = ("x",),
+        **base_kwargs: Any,
+    ):
+        super().__init__(data_keys=data_keys, **base_kwargs)
+        self.edge_attr = tuple(edge_attr)
+        self.pooling = getattr(pool, pooling) if pooling else None
+        self.activation = getattr(nn, activation)() if activation else None
+        self.ffnet = FFNet(**ffn_param) if ffn_param else None
 
-        if 'edge_attr' in model_param:
-            self.edge_attr = model_param['edge_attr']
-        else: 
-            self.edge_attr = []
+    @staticmethod
+    def _get(data: Any, key: str, default: Any = None) -> Any:
+        return data.get(key, default) if isinstance(data, dict) else getattr(data, key, default)
 
-        if 'pooling' in model_param and model_param['pooling'] is not None:
-            self.pooling = getattr(pool, model_param['pooling'])
-        else: 
-            self.pooling = None
+    @staticmethod
+    def _call_layer(
+        layer: nn.Module,
+        x: torch.Tensor,
+        edge_index: torch.Tensor | None,
+        edge_attr: torch.Tensor | None,
+        batch: torch.Tensor | None,
+    ) -> torch.Tensor:
+        params = _forward_params(type(layer))
+        if "batch" in params:
+            return layer(x, batch=batch)
+        if "edge_index" in params and "edge_attr" in params:
+            return layer(x, edge_index=edge_index, edge_attr=edge_attr)
+        if "edge_index" in params:
+            return layer(x, edge_index=edge_index)
+        return layer(x)
 
-        if 'activation' in model_param and model_param['activation'] is not None:
-            self.activation = getattr(nn, model_param['activation'])()
+    def _prepare_inputs(
+        self,
+        data: Any,
+        edge_index: torch.Tensor | None,
+        edge_attr: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        if torch.is_tensor(data):
+            return data, edge_index, edge_attr, None
+
+        skip = {"edge_index", "batch"}
+        if self.target_key is not None:
+            skip.add(self.target_key)
+
+        x_parts: list[torch.Tensor] = []
+        edge_parts: list[torch.Tensor] = []
+
+        if self.embeddings:
+            for key, emb in self.embed_features(data).items():
+                (edge_parts if key in self.edge_attr else x_parts).append(emb)
+                skip.add(key)
+
+        for key in self.edge_attr:
+            if key not in skip:
+                val = self._get(data, key)
+                if val is not None:
+                    edge_parts.append(val)
+                skip.add(key)
+
+        if edge_parts:
+            edge_attr = torch.cat(edge_parts, dim=-1)
+
+        if isinstance(data, dict):
+            edge_index = data.get("edge_index", edge_index)
+            x_parts.extend(v for k, v in data.items() if k not in skip)
+        elif self.data_keys and all(hasattr(data, k) for k in self.data_keys):
+            edge_index = getattr(data, "edge_index", edge_index)
+            x_parts.extend(getattr(data, k) for k in self.data_keys if k not in skip)
         else:
-            self.activation = None
-            
-        if 'ffn_param' in model_param and model_param['ffn_param'] is not None:
-            self.ffnet = FFNet(model_param['ffn_param'])
-        else:
-            self.ffnet = None
+            return data, edge_index, edge_attr, None
 
-    def build(self, **model_param):
-        self.layers = []
-        self.edge_attr = []
-        self.data_keys = []
-        raise NotImplementedError('subclass and implement build()...')
+        x = x_parts[0] if len(x_parts) == 1 else torch.cat(x_parts, dim=-1)
+        batch = self._get(data, "batch")
+        return x, edge_index, edge_attr, batch
 
-    def forward(self, data, edge_index=None, edge_attr=None, **kwargs):
-        """
-        Data.feature = array
-        Data['feature'] = array
+    def forward(
+        self,
+        data: Any,
+        edge_index: torch.Tensor | None = None,
+        edge_attr: torch.Tensor | None = None,
+        batch: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        x, edge_index, edge_attr, data_batch = self._prepare_inputs(data, edge_index, edge_attr)
+        batch = batch if batch is not None else data_batch
 
-        data must be passed as a Data object (not dict) if a layer requires the batch parameter
-        """
-        filter_keys = ['edge_index'] # keys not to be included or already included
-        if self.y is not None: filter_keys.append(self.y)
-        edge_attr = []
-        x = []    
-        # if any features are to be embedded, embed them, add keys to filter
-        if self.embed_param is not None:
-            embedded_dict = self.embed_features(data)
-            for e, embed in embedded_dict.items():
-                if e in self.edge_attr:
-                    edge_attr.append(embed)
-                else:
-                    x.append(embed)
-                filter_keys.append(e)
-        # collect the edge attributes (if any) and concatenate them
-        if len(self.edge_attr) > 0:
-            for j in self.edge_attr:
-                if j not in filter_keys:
-                    if type(data) == dict:
-                        edge_attr.append(data[j])
-                    else:
-                        edge_attr.append(getattr(data, j))
-            edge_attr = cat(edge_attr, dim=1)
-        # collect the continuous features and concat them to any embedded features already collected
-        # pick out the batch and edge_index features if exist
-        if type(data) == dict:
-            for k in data.keys():
-                if k == 'edge_index':
-                    edge_index = data['edge_index']
-                if k not in filter_keys:
-                    x.append(data[k])      
-            if len(x) != 0: x = cat(x, dim=-1)
-                
-        elif self.data_keys is not None and all(hasattr(data, dk) for dk in self.data_keys):
-            for k in self.data_keys:
-                if k not in filter_keys:
-                    x.append(getattr(data, k))
-            if len(x) != 0: x = cat(x, dim=-1)
-            edge_index = getattr(data, 'edge_index', None)
-        else:
-            x = data
+        for block in self.layers:
+            sublayers = block if isinstance(block, nn.Sequential) else (block,)
+            for layer in sublayers:
+                x = self._call_layer(layer, x, edge_index, edge_attr, batch)
 
-        batch = getattr(data, 'batch', None)
-        # route the data to the layers
-        for l in self.layers: 
-            if hasattr(l, 'forward'):
-                # inspect the forward() of the layer inorder to route inputs
-                fwd_param = inspect.signature(l.forward).parameters
-                if 'input' in fwd_param: # the Sequence module
-                    for s in l:
-                        fwd_param = inspect.signature(s.forward).parameters
-                        if 'x' and 'batch' in fwd_param: 
-                            x = s(x, batch=batch)
-                        elif 'x' and 'edge_index' and 'edge_attr' in fwd_param:
-                            x = s(x, edge_index=edge_index, edge_attr=edge_attr)
-                        elif 'x' and 'edge_index' in fwd_param:
-                            x = s(x, edge_index=edge_index)
-                        elif 'x' in fwd_param:
-                            x = s(x)
-                        else:
-                            pass
-                else:        
-                    if 'x' and 'batch' in fwd_param:
-                        x = l(x, batch=batch)
-                    elif 'x' and 'edge_index' and 'edge_attr' in fwd_param:
-                        x = l(x, edge_index=edge_index, edge_attr=edge_attr)
-                    elif 'x' and 'edge_index' in fwd_param:
-                        x = l(x, edge_index=edge_index)
-                    elif 'x' in fwd_param:
-                        x = l(x)
-                    else:
-                        pass  
-                        
         if self.pooling is not None:
             x = self.pooling(x, batch=batch)
         if self.activation is not None:
             x = self.activation(x)
         if self.ffnet is not None:
             x = self.ffnet(x)
-            
         return x
 
-    def gonv_unit(self, in_channels, out_channels, norm_param={}, layer_param={},
-                      convolution='SAGEConv', dropout=.1, conv_act='ReLU', normal ='LayerNorm'):
-        """graph convolution unit"""
-        layers = []
-        if convolution in ['NetConv']: 
-            layers.append(NetConv(in_channels, out_channels, **layer_param))
-        else: 
-            layers.append(getattr(conv, convolution)(in_channels, out_channels, **layer_param))
-        if normal is not None:
-            layers.append(getattr(norm, normal)(out_channels, **norm_param))
-        if conv_act is not None: layers.append(getattr(nn, conv_act)())
-        if dropout is not None: layers.append(nn.Dropout(p=dropout))
 
-        return nn.Sequential(*layers)
-        
-        
-class NetConv(nn.Module):
-    """NNConv wrapper which includes the network for edge attributes"""
-    
-    def __init__(self, in_channels, out_channels, edge_features=0, aggr='mean'):
-        super().__init__()
-        fnn = CModel.ff_unit(self, edge_features, in_channels*out_channels)
-        self.conv = NNConv(in_channels, out_channels, fnn, aggr=aggr)
-
-    def forward(self, x, edge_index, edge_attr):
-        return self.conv.forward(x, edge_index, edge_attr)
-        
-          
 class GraphNet(GModel):
-    """
-    builds PyG conv nets
-    
-    in_channels = node feature length
-    out_channels = model output length
-    hidden = hidden length (hidden = out_channel when depth == 1)
-    depth = number of layers
-    conv = 'SAGEConv'
-    pooling = 'global_mean'/None
-    dropout = float/None
-    softmax = True/False
-    activation = torch.nn.activation class name 'ReLU'
-    normal = torch_geometric.norm class name 'LayerNorm'
-    norm_param
-    layer_param
-    """
-    def build(self, in_channels=0, hidden=0, out_channels=0, depth=2, dropout=.2,
-              pooling='global_mean_pool', activation='ReLU', normal='LayerNorm',
-              convolution='SAGEConv', conv_act='ReLU', data_keys=['x'], edge_attr=[], 
-              layer_param={}, norm_param={}, ffn_param=None, embed_param=None, **kwargs):
+    """Multi-layer PyG convolutional network."""
 
-        """ffn_param={'in_channels': 0, 'hidden': 0, 'out_channels': 0, 'activation': 'ReLU'}
-        """
-        self.data_keys = data_keys
-        self.edge_attr = edge_attr
-        
-        self.layers = []
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        hidden: int = 0,
+        depth: int = 2,
+        dropout: float | None = 0.2,
+        pooling: str | None = "global_mean_pool",
+        activation: str | None = "ReLU",
+        normal: str | None = "LayerNorm",
+        convolution: str = "SAGEConv",
+        conv_act: str | None = "ReLU",
+        layer_param: dict[str, Any] | None = None,
+        norm_param: dict[str, Any] | None = None,
+        **base_kwargs: Any,
+    ):
+        super().__init__(pooling=pooling, activation=activation, **base_kwargs)
+        dims = [in_channels] + [hidden] * max(0, depth - 1) + [out_channels]
+        for i in range(depth):
+            is_last = i == depth - 1
+            self.layers.append(
+                gonv_unit(
+                    dims[i],
+                    dims[i + 1],
+                    convolution=convolution,
+                    conv_act=None if is_last else conv_act,
+                    dropout=None if is_last else dropout,
+                    normal=None if is_last else normal,
+                    layer_param=layer_param,
+                    norm_param=norm_param,
+                )
+            )
 
-        self.layers.append(self.gonv_unit(in_channels, hidden, convolution=convolution, 
-                                            conv_act=conv_act, dropout=dropout, normal=normal,
-                                            norm_param=norm_param, layer_param=layer_param))
-        if depth != 1:
-            for d in range(depth-2):
-                self.layers.append(self.gonv_unit(hidden, hidden, convolution=convolution, 
-                                                    conv_act=conv_act, dropout=dropout, normal=normal,
-                                                    norm_param=norm_param, layer_param=layer_param))
-            self.layers.append(self.gonv_unit(hidden, out_channels, convolution=convolution, 
-                                                conv_act=None, dropout=None, normal=None,
-                                                norm_param=norm_param, layer_param=layer_param))
-        
-        print('GraphNet {} loaded...'.format(convolution))
 
-                                    
-    
-class GraphNetVariationalEncoder(GModel):
-    """https://pytorch-geometric.readthedocs.io/en/2.5.2/_modules/torch_geometric/nn/models/autoencoder.html
-    https://arxiv.org/abs/1611.07308
-    """
-    
-    def build(self, in_channels=0, hidden=0, out_channels=0, convolution='GCNConv'):
-        
-        self.conv1 = GraphNet({'in_channels': in_channels, 'hidden': hidden, 'depth': 1, 
-                               'activation': None, 'convolution': convolution, 
-                               'dropout': None, 'normal': None, 'conv_act': None})
-        self.conv2 = GraphNet({'in_channels': hidden, 'hidden': out_channels, 'depth': 1, 
-                               'activation': None, 'convolution': convolution, 
-                               'dropout': None, 'normal': None, 'conv_act': None})
+class GraphNetVariationalEncoder(nn.Module):
+    """Variational Graph Auto-Encoder (Kipf & Welling, 2016)."""
 
-        print('GraphNetVariationalEncoder loaded...')
+    def __init__(
+        self,
+        in_channels: int,
+        hidden: int,
+        out_channels: int,
+        convolution: str = "GCNConv",
+        **kwargs: Any,
+    ):
+        super().__init__()
+        shared = dict(
+            depth=1,
+            pooling=None,
+            activation=None,
+            convolution=convolution,
+            dropout=None,
+            normal=None,
+            **kwargs,
+        )
+        self.conv1 = GraphNet(in_channels=in_channels, out_channels=hidden, conv_act="ReLU", **shared)
+        self.conv_mu = GraphNet(in_channels=hidden, out_channels=out_channels, conv_act=None, **shared)
+        self.conv_logstd = GraphNet(in_channels=hidden, out_channels=out_channels, conv_act=None, **shared)
 
-    def forward(self, data):
-
-        z = self.conv1(data)
-        mu = self.conv2(z, edge_index=data.edge_index, batch=data.batch)
-        logstd = self.conv2(z, edge_index=data.edge_index, batch=data.batch)
-        # reparametrize
-        if self.training:
-            z = mu + randn_like(logstd) * exp(logstd)
-
+    def forward(self, data: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        h = self.conv1(data)
+        mu = self.conv_mu(h, edge_index=data.edge_index, batch=data.batch)
+        logstd = self.conv_logstd(h, edge_index=data.edge_index, batch=data.batch).clamp(max=MAX_LOGSTD)
+        z = mu + torch.randn_like(logstd) * torch.exp(logstd) if self.training else mu
         return z, mu, logstd
-        
-        
-class EncoderLoss():
-    """criterion for Adversarial Variational Auto Encoders
-    https://arxiv.org/abs/1802.04407
-    
-    Decoder = takes embeddings (z) and adjacency matrix (edge_index) returns 
-        probabilities that an edge exists
-        
-    adversarial = True/False toggles adversarial regularizing MLP enforcing 
-        standard normal distribution prior
-    """
-    
-    def __init__(self, Decoder=pygmodels.InnerProductDecoder, decoder_param={},
-                       adversarial=False, disc_param={}):
-    
-        self.decoder = Decoder(**decoder_param)
+
+
+class EncoderLoss(nn.Module):
+    """Criterion for (Adversarial) Variational Graph Auto-Encoders."""
+
+    def __init__(
+        self,
+        decoder: nn.Module | None = None,
+        adversarial: bool = False,
+        disc_param: dict[str, Any] | None = None,
+        disc_lr: float = 1e-2,
+        disc_steps: int = 5,
+    ):
+        super().__init__()
+        self.decoder = decoder if decoder is not None else pygmodels.InnerProductDecoder()
         self.adversarial = adversarial
+        self.disc_steps = disc_steps
         if self.adversarial:
-            self.discriminator = FFNet(disc_param)
-            self.disc_optimizer = Adam(self.discriminator.parameters(), lr=.01)
-            
-    def __call__(self, z, mu, logstd, data, flag):
-        return self.forward(z, mu, logstd, data, flag)
+            if not disc_param:
+                raise ValueError("disc_param must be provided when adversarial=True.")
+            self.discriminator = FFNet(**disc_param)
+            self.disc_optimizer = Adam(self.discriminator.parameters(), lr=disc_lr)
 
-    def to(self, device):
-        self.decoder.to(device)
-        if self.adversarial:
-            self.discriminator.to(device)
+    def reg_loss(self, z: torch.Tensor) -> torch.Tensor:
+        logits = self.discriminator(z)
+        return F.binary_cross_entropy_with_logits(logits, torch.ones_like(logits))
 
-    def reg_loss(self, z):
-        """Computes the regularization loss of the encoder."""
-        reg_loss = -log(sigmoid(self.discriminator(z)) + 1e-15).mean()
-        return reg_loss
+    def discriminator_loss(self, z: torch.Tensor) -> torch.Tensor:
+        real_logits = self.discriminator(torch.randn_like(z))
+        fake_logits = self.discriminator(z.detach())
+        return (
+            F.binary_cross_entropy_with_logits(real_logits, torch.ones_like(real_logits))
+            + F.binary_cross_entropy_with_logits(fake_logits, torch.zeros_like(fake_logits))
+        )
 
-    def discriminator_loss(self, z):
-        """Computes the loss of the discriminator"""
-        real = sigmoid(self.discriminator(randn_like(z)))
-        fake = sigmoid(self.discriminator(z.detach()))
-
-        real_loss = -log(real + 1e-15).mean()
-        fake_loss = -log(1 - fake + 1e-15).mean()
-
-        return real_loss + fake_loss
-
-    def recon_loss(self, z, data):
-        """Given latent variable (z), computes the binary cross
-        entropy loss for positive edges (pos_edge_index) and negative
-        sampled edges (neg_edge_index)."""
-
+    def recon_loss(self, z: torch.Tensor, data: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         pos_edge_index = data.edge_index
-        neg_edge_index = batched_negative_sampling(pos_edge_index, data.batch, 
-                                                       method='dense', force_undirected=True)
+        neg_edge_index = batched_negative_sampling(
+            pos_edge_index, data.batch, method="dense", force_undirected=True
+        )
+        pos_pred = self.decoder(z, pos_edge_index, sigmoid=True).clamp(EPS, 1.0 - EPS)
+        neg_pred = self.decoder(z, neg_edge_index, sigmoid=True).clamp(EPS, 1.0 - EPS)
 
-        pos_pred = self.decoder(z, pos_edge_index, sigmoid=True)
-        neg_pred = self.decoder(z, neg_edge_index, sigmoid=True)
+        loss = -torch.log(pos_pred).mean() - torch.log(1.0 - neg_pred).mean()
+        y_pred = torch.cat([pos_pred, neg_pred], dim=0)
+        y = torch.cat([z.new_ones(pos_pred.size(0)), z.new_zeros(neg_pred.size(0))], dim=0)
+        return loss, y_pred, y
 
-        pos_loss = -log(pos_pred + 1e-15).mean()
-        neg_loss = -log(1 - neg_pred + 1e-15).mean()
-        recon_loss = pos_loss + neg_loss
+    @staticmethod
+    def kl_loss(mu: torch.Tensor, logstd: torch.Tensor) -> torch.Tensor:
+        logstd = logstd.clamp(max=MAX_LOGSTD)
+        return -0.5 * torch.mean(torch.sum(1 + 2 * logstd - mu.pow(2) - logstd.exp().pow(2), dim=1))
 
-        pos_y = z.new_ones(pos_edge_index.size(1))
-        neg_y = z.new_zeros(neg_edge_index.size(1))
-        y = cat([pos_y, neg_y], dim=0)
-        y_pred = cat([pos_pred, neg_pred], dim=0)
-
-        return recon_loss, y_pred, y
-
-    def kl_loss(self, mu, logstd):
-        logstd = logstd.clamp(max=10)
-        return -0.5 * mean(sum(1 + 2 * logstd - mu**2 - logstd.exp()**2, dim=1))
-        
-    def forward(self, z, mu, logstd, data, flag):
-        recon_loss, y_pred, y = self.recon_loss(z, data)
-        kl_loss = self.kl_loss(mu, logstd)
+    def forward(
+        self,
+        z: torch.Tensor,
+        mu: torch.Tensor,
+        logstd: torch.Tensor,
+        data: Any,
+        train: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        recon, y_pred, y = self.recon_loss(z, data)
+        loss = recon + self.kl_loss(mu, logstd)
 
         if self.adversarial:
-            if flag == 'train':
-                for _ in range(5):
-                    self.disc_optimizer.zero_grad()
-                    disc_loss = self.discriminator_loss(z)
-                    disc_loss.backward()
+            if train:
+                for _ in range(self.disc_steps):
+                    self.disc_optimizer.zero_grad(set_to_none=True)
+                    self.discriminator_loss(z).backward()
                     self.disc_optimizer.step()
-            reg_loss = self.reg_loss(z)
-            loss = recon_loss + kl_loss + reg_loss
-        else: 
-            loss = recon_loss + kl_loss
+            loss = loss + self.reg_loss(z)
 
         return loss, y_pred, y
 
 
 class PygModel(nn.Module):
-    """
-    A PyG model wrapper
-    
-    model_name = 'ModelName'
-    pooling = 'global_mean' / None
-    softmax = True/False
-    pyg_param = {'in_channels': int,
-                 'hidden_channels': int,
-                 'num_layers': int,
-                 'out_channels': int,
-                 'dropout': float,
-                 'norm': None}
-    ffn_param = {'model_name': 'funnel',
-                 'in_channels': int,
-                 'hidden': int,
-                 'out_channels': int,
-                 'activation': 'ReLU'}
-    """
-    
-    def __init__(self, model_param):
+    """Thin wrapper around torch_geometric.nn.models."""
+
+    def __init__(
+        self,
+        model_name: str,
+        pyg_param: dict[str, Any],
+        pooling: str | None = None,
+        ffn_param: dict[str, Any] | None = None,
+        softmax: bool = False,
+    ):
         super().__init__()
-        
-        launcher = getattr(pygmodels, model_param['model_name'])
-        self.model = launcher(**model_param['pyg_param'])
+        self.model = getattr(pygmodels, model_name)(**pyg_param)
+        self.pooling = getattr(pool, pooling) if pooling else None
+        self.ffnet = FFNet(**ffn_param) if ffn_param else None
+        self.softmax = softmax
 
-        if 'pooling' in model_param and model_param['pooling'] is not None:
-            self.pooling = getattr(pool, model_param['pooling'])
-        else: self.pooling = None
-            
-        if 'ffn_param' in model_param and model_param['ffn_param'] is not None:
-            self.ffnet = FFNet(model_param['ffn_param'])
-        else: self.ffnet = None
-            
-        if 'softmax' in model_param and model_param['softmax'] is True:
-            self.softmax = True
-        else: self.softmax = None
-        
-        print('pytorch geometric model {} loaded...'.format(model_param['model_name']))
-        
-    def forward(self, data):
-
+    def forward(self, data: Any) -> torch.Tensor:
         x = self.model(data.x, data.edge_index)
-        
-        if self.pooling:
+        if self.pooling is not None:
             x = self.pooling(x, data.batch)
-            
-        if self.ffnet:
-            x = self.ffnet(x)  
-            
-        if self.softmax: 
-            x = F.log_softmax(x, dim=1)
-            
-        return x          
-        
-            
-            
-            
-        
-        
-
-
+        if self.ffnet is not None:
+            x = self.ffnet(x)
+        if self.softmax:
+            x = F.log_softmax(x, dim=-1)
+        return x
